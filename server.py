@@ -1,4 +1,4 @@
-import os, sqlite3, hashlib, secrets, json, time, threading, urllib.request, re
+import os, sqlite3, hashlib, secrets, json, time, threading, urllib.request, re, base64, binascii
 from collections import defaultdict, deque
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from http.cookies import SimpleCookie
@@ -12,6 +12,7 @@ def db():
 with db() as c:
  c.executescript('CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE COLLATE NOCASE, salt TEXT, password TEXT); CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER, created INTEGER); CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, sender INTEGER, recipient INTEGER, body TEXT, created INTEGER);')
 with db() as c:
+ c.execute("CREATE TABLE IF NOT EXISTS profiles(user_id INTEGER PRIMARY KEY, avatar TEXT NOT NULL DEFAULT '', wallpaper TEXT NOT NULL DEFAULT '', font_size INTEGER NOT NULL DEFAULT 15)")
  c.execute('CREATE TABLE IF NOT EXISTS call_signals(id INTEGER PRIMARY KEY, sender INTEGER NOT NULL, recipient INTEGER NOT NULL, call_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, created INTEGER NOT NULL)')
  c.execute('CREATE TABLE IF NOT EXISTS login_events(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, created INTEGER NOT NULL, event TEXT NOT NULL)')
  c.execute('CREATE TABLE IF NOT EXISTS folders(id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, name TEXT NOT NULL)')
@@ -52,15 +53,16 @@ class Handler(BaseHTTPRequestHandler):
    u=self.user(c)
    if not u: return self.reply({'error':'Войдите в аккаунт'},401)
    if p.path=='/api/me': return self.reply(dict(u))
+   if p.path=='/api/profile':
+    row=c.execute('SELECT avatar,wallpaper,font_size FROM profiles WHERE user_id=?',(u['id'],)).fetchone(); return self.reply(dict(row) if row else {'avatar':'','wallpaper':'','font_size':15})
    if p.path=='/api/users':
-    rows=c.execute('SELECT id,username FROM users WHERE id!=? ORDER BY username',(u['id'],)).fetchall(); return self.reply([dict(x) for x in rows])
+    rows=c.execute("SELECT u.id,u.username,COALESCE(p.avatar,'') AS avatar FROM users u LEFT JOIN profiles p ON p.user_id=u.id WHERE u.id!=? ORDER BY u.username",(u['id'],)).fetchall(); return self.reply([dict(x) for x in rows])
    if p.path=='/api/turn':
-    key=os.environ.get('CF_TURN_KEY_ID',''); token=os.environ.get('CF_TURN_API_TOKEN','')
-    if not key or not token: return self.reply({'error':'Защищённые звонки ещё не настроены: необходим TURN-сервер.'},503)
-    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',key): return self.reply({'error':'Ошибка настройки TURN-сервера.'},503)
+    token=os.environ.get('TURNIX_API_TOKEN','')
+    if not token: return self.reply({'error':'Защищённые звонки ещё не настроены: необходим TURN-сервер.'},503)
     if not self.rate_limit(('turn-user',u['id']),12,3600): return self.reply({'error':'Слишком много запросов на звонок. Попробуйте позже.'},429)
     try:
-     request=urllib.request.Request('https://rtc.live.cloudflare.com/v1/turn/keys/'+key+'/credentials/generate-ice-servers',data=json.dumps({'ttl':3600}).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},method='POST')
+     request=urllib.request.Request('https://turnix.io/api/v1/credentials/ice',data=json.dumps({'ttl':3600}).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},method='POST')
      with urllib.request.urlopen(request,timeout=8) as response: result=json.load(response)
      servers=result.get('iceServers',[])
      if not isinstance(servers,list) or not any(any(str(url).startswith(('turn:','turns:')) for url in (server.get('urls') if isinstance(server.get('urls'),list) else [server.get('urls','')])) for server in servers if isinstance(server,dict)): raise ValueError('missing TURN')
@@ -80,7 +82,7 @@ class Handler(BaseHTTPRequestHandler):
     fs=c.execute('SELECT id,name FROM folders WHERE owner=? ORDER BY id',(u['id'],)).fetchall()
     return self.reply([{'id':f['id'],'name':f['name'],'items':[dict(x) for x in c.execute('SELECT kind,item_id FROM folder_items WHERE folder_id=?',(f['id'],)).fetchall()]} for f in fs])
    if p.path=='/api/contacts':
-    rows=c.execute('SELECT u.id,u.username FROM contacts ct JOIN users u ON u.id=ct.contact WHERE ct.owner=? ORDER BY u.username',(u['id'],)).fetchall(); return self.reply([dict(x) for x in rows])
+    rows=c.execute("SELECT u.id,u.username,COALESCE(p.avatar, '') AS avatar FROM contacts ct JOIN users u ON u.id=ct.contact LEFT JOIN profiles p ON p.user_id=u.id WHERE ct.owner=? ORDER BY u.username",(u['id'],)).fetchall(); return self.reply([dict(x) for x in rows])
    if p.path=='/api/groups':
     rows=c.execute('SELECT g.id,g.name FROM groups_chat g JOIN group_members m ON m.group_id=g.id WHERE m.user_id=? ORDER BY g.name',(u['id'],)).fetchall(); return self.reply([dict(x) for x in rows])
    if p.path=='/api/group_messages':
@@ -107,7 +109,7 @@ class Handler(BaseHTTPRequestHandler):
   if self.path in ('/api/register','/api/login','/api/change_password') and not self.rate_limit(('auth',ip),10,300): return self.reply({'error':'Слишком много попыток. Подождите несколько минут.'},429)
   try:
    n=int(self.headers.get('Content-Length','0'))
-   if n>10000: return self.reply({'error':'Слишком большой запрос'},413)
+   if n>(500000 if self.path=='/api/profile_save' else 10000): return self.reply({'error':'Слишком большой запрос'},413)
    data=json.loads(self.rfile.read(n)); assert isinstance(data,dict)
   except Exception: return self.reply({'error':'Неверный запрос'},400)
   with db() as c:
@@ -129,6 +131,17 @@ class Handler(BaseHTTPRequestHandler):
    if not u: return self.reply({'error':'Войдите в аккаунт'},401)
    if self.path=='/api/logout':
     cookie=SimpleCookie(); cookie.load(self.headers.get('Cookie','')); token=cookie.get('session'); c.execute('DELETE FROM sessions WHERE token=?',(token.value if token else '',)); return self.reply({'ok':True},cookie='session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0')
+   if self.path=='/api/profile_save':
+    avatar=data.get('avatar',''); wallpaper=data.get('wallpaper',''); font=data.get('font_size',15)
+    def valid_image(value,limit):
+     if value=='': return True
+     if not isinstance(value,str) or len(value)>limit or not value.startswith('data:image/jpeg;base64,'): return False
+     try:
+      raw=base64.b64decode(value.split(',',1)[1],validate=True)
+      return raw.startswith(b'\xff\xd8\xff') and raw.endswith(b'\xff\xd9')
+     except (ValueError,binascii.Error): return False
+    if not isinstance(font,int) or isinstance(font,bool) or not 12<=font<=22 or not valid_image(avatar,120000) or not valid_image(wallpaper,320000): return self.reply({'error':'Некорректные настройки или изображение слишком большое'},400)
+    c.execute('INSERT INTO profiles(user_id,avatar,wallpaper,font_size) VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET avatar=excluded.avatar,wallpaper=excluded.wallpaper,font_size=excluded.font_size',(u['id'],avatar,wallpaper,font)); return self.reply({'ok':True})
    if self.path=='/api/call_signal':
     peer=data.get('peer'); call_id=data.get('call_id'); kind=data.get('kind'); payload=data.get('payload','{}')
     if not isinstance(peer,int) or isinstance(peer,bool) or peer==u['id'] or not isinstance(call_id,str) or len(call_id)>80 or not call_id or kind not in ('offer','answer','ice','hangup','decline','busy') or not isinstance(payload,str) or len(payload)>8000 or not c.execute('SELECT 1 FROM users WHERE id=?',(peer,)).fetchone(): return self.reply({'error':'Неверные данные звонка'},400)
