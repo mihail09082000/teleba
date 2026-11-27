@@ -1,4 +1,4 @@
-import os, sqlite3, hashlib, secrets, json, time, threading
+import os, sqlite3, hashlib, secrets, json, time, threading, urllib.request, re
 from collections import defaultdict, deque
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from http.cookies import SimpleCookie
@@ -54,6 +54,18 @@ class Handler(BaseHTTPRequestHandler):
    if p.path=='/api/me': return self.reply(dict(u))
    if p.path=='/api/users':
     rows=c.execute('SELECT id,username FROM users WHERE id!=? ORDER BY username',(u['id'],)).fetchall(); return self.reply([dict(x) for x in rows])
+   if p.path=='/api/turn':
+    key=os.environ.get('CF_TURN_KEY_ID',''); token=os.environ.get('CF_TURN_API_TOKEN','')
+    if not key or not token: return self.reply({'error':'Защищённые звонки ещё не настроены: необходим TURN-сервер.'},503)
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',key): return self.reply({'error':'Ошибка настройки TURN-сервера.'},503)
+    if not self.rate_limit(('turn-user',u['id']),12,3600): return self.reply({'error':'Слишком много запросов на звонок. Попробуйте позже.'},429)
+    try:
+     request=urllib.request.Request('https://rtc.live.cloudflare.com/v1/turn/keys/'+key+'/credentials/generate-ice-servers',data=json.dumps({'ttl':3600}).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},method='POST')
+     with urllib.request.urlopen(request,timeout=8) as response: result=json.load(response)
+     servers=result.get('iceServers',[])
+     if not isinstance(servers,list) or not any(any(str(url).startswith(('turn:','turns:')) for url in (server.get('urls') if isinstance(server.get('urls'),list) else [server.get('urls','')])) for server in servers if isinstance(server,dict)): raise ValueError('missing TURN')
+     return self.reply({'iceServers':servers})
+    except Exception: return self.reply({'error':'Не удалось подключить защищённые звонки. Попробуйте позже.'},503)
    if p.path=='/api/call_signals':
     c.execute('DELETE FROM call_signals WHERE created<?',(int(time.time())-120,))
     rows=c.execute('SELECT id,sender,call_id,kind,payload,created FROM call_signals WHERE recipient=? ORDER BY id LIMIT 100',(u['id'],)).fetchall()
